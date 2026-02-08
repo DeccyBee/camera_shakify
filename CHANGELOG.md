@@ -3,6 +3,8 @@
 
 ## [Unreleased]
 
+- Added seamless loop feature: user-defined loop start/end frames with automatic crossfade blending for invisible loop transitions. Includes easing options (Linear, Smooth, Ease In, Ease Out) and auto/manual blend frame control.
+
 
 ## [0.5.1] - 2026-02-07
 
@@ -26,20 +28,8 @@
 - Turned into a [Blender Extension](https://extensions.blender.org/add-ons/camera-shakify/).  No functional changes.
 
 
-## [0.2.0]
-
-To be filled out.
-
-
-## [0.1.0]
-
-To be filled out.
-
-
-[Unreleased]: https://github.com/cessen/colorbox/compare/v0.5.1...HEAD
-[0.5.1]: https://github.com/cessen/colorbox/compare/v0.5.0...v0.5.1
-[0.5.0]: https://github.com/cessen/colorbox/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/cessen/colorbox/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/cessen/colorbox/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/cessen/colorbox/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/cessen/colorbox/releases/tag/v0.1.0
+[Unreleased]: https://github.com/EatTheFuture/camera_shakify/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/EatTheFuture/camera_shakify/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/EatTheFuture/camera_shakify/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/EatTheFuture/camera_shakify/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/EatTheFuture/camera_shakify/releases/tag/v0.3.0

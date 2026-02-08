@@ -62,6 +62,90 @@ class CameraShakeInstance(bpy.types.PropertyGroup):
         precision=1,
         step=100.0,
     )
+    use_loop: bpy.props.BoolProperty(
+        name="Loop",
+        default=False,
+        options=set(),
+    )
+    loop_start: bpy.props.IntProperty(
+        name="Loop Start",
+        default=1,
+        min=0,
+        options=set(),
+    )
+    loop_end: bpy.props.IntProperty(
+        name="Loop End",
+        default=120,
+        min=1,
+        options=set(),
+    )
+    loop_blend_auto: bpy.props.BoolProperty(
+        name="Auto Blend",
+        default=True,
+        options=set(),
+    )
+    loop_blend_frames: bpy.props.IntProperty(
+        name="Blend Frames",
+        default=24,
+        min=1,
+        options=set(),
+    )
+    loop_easing: bpy.props.EnumProperty(
+        name="Easing",
+        items=[
+            ('LINEAR', "Linear", ""),
+            ('SMOOTH', "Smooth", ""),
+            ('EASE_IN', "Ease In", ""),
+            ('EASE_OUT', "Ease Out", ""),
+        ],
+        default='SMOOTH',
+        options=set(),
+    )
+
+
+def _camera_shakify_loop_eval(frame, frame_offset, speed, K,
+                               loop_start, loop_end):
+    L = max(loop_end - loop_start, 2.0)
+    timeline_f = (-frame_offset + frame) - loop_start
+    cycle_pos = timeline_f % L
+    return (cycle_pos * speed * K) % 1.0
+
+
+def _camera_shakify_loop_target_eval(frame, frame_offset, speed, K,
+                                      loop_start, loop_end):
+    L = max(loop_end - loop_start, 2.0)
+    D = L * speed * K
+    E = D - round(D)
+    timeline_f = (-frame_offset + frame) - loop_start
+    cycle_pos = timeline_f % L
+    return (cycle_pos * speed * K - E) % 1.0
+
+
+def _camera_shakify_loop_fade(frame, frame_offset,
+                               loop_start, loop_end, blend_frames, easing_type):
+    L = max(loop_end - loop_start, 2.0)
+    B = blend_frames
+    if B <= 0:
+        B = max(6.0, L * 0.2)
+    B = min(B, L * 0.9)
+    B = max(B, 1.0)
+    timeline_f = (-frame_offset + frame) - loop_start
+    cycle_pos = timeline_f % L
+    blend_start = L - B
+    if cycle_pos < blend_start:
+        return 1.0
+    else:
+        t = (cycle_pos - blend_start) / B
+        t = max(0.0, min(1.0, t))
+        easing = int(easing_type)
+        if easing == 1:
+            t = t * t * (3.0 - 2.0 * t)
+        elif easing == 2:
+            t = t * t
+        elif easing == 3:
+            t = 1.0 - (1.0 - t) * (1.0 - t)
+        return 1.0 - t
+
 
 if __name__ == "__main__":
     # Only register the property if it doesn't already exist.  This is to guard against replacing
@@ -69,6 +153,14 @@ if __name__ == "__main__":
     if not hasattr(bpy.types.Object, "camera_shakes"):
         bpy.utils.register_class(CameraShakeInstance)
         bpy.types.Object.camera_shakes = bpy.props.CollectionProperty(type=CameraShakeInstance)
+
+    # Register the driver functions for looped shakes.
+    if "camera_shakify_loop_eval" not in bpy.app.driver_namespace:
+        bpy.app.driver_namespace["camera_shakify_loop_eval"] = _camera_shakify_loop_eval
+    if "camera_shakify_loop_target_eval" not in bpy.app.driver_namespace:
+        bpy.app.driver_namespace["camera_shakify_loop_target_eval"] = _camera_shakify_loop_target_eval
+    if "camera_shakify_loop_fade" not in bpy.app.driver_namespace:
+        bpy.app.driver_namespace["camera_shakify_loop_fade"] = _camera_shakify_loop_fade
 """
 
 

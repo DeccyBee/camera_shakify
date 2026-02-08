@@ -2,6 +2,9 @@
 *.blend
 *.blend?
 
+# Claude Code local files
+.claude/
+
 *.zip
 
 # Byte-compiled / optimized / DLL files

@@ -18,7 +18,7 @@
 
 bl_info = {
     "name": "Camera Shakify",
-    "version": (0, 5, 0),
+    "version": (0, 5, 1),
     "author": "Nathan Vegdahl, Ian Hubert",
     "blender": (4, 4, 0),
     "description": "Add captured camera shake/wobble to your cameras",
@@ -31,6 +31,7 @@ import re
 import math
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.types import Camera, Context
 from .action_utils import action_to_python_data_text, ensure_shake_in_action, action_slot_frame_range, ensure_action
 from .shake_data import SHAKE_LIST
@@ -58,6 +59,113 @@ SCALE_MAX = 100.0
 
 # The maximum supported world unit scale.
 UNIT_SCALE_MAX = 1000.0
+
+
+#========================================================
+# Custom driver function for looped camera shake.
+#========================================================
+
+def _camera_shakify_loop_eval(frame, frame_offset, speed, K,
+                               loop_start, loop_end):
+    """Compute looped eval_time for camera shake ACTION constraint.
+
+    The shake loops between loop_start and loop_end (timeline frames).
+    Speed controls how fast the shake wiggles within each cycle.
+
+    Returns eval_time in [0.0, 1.0).
+    """
+    L = max(loop_end - loop_start, 2.0)
+
+    # Timeline frame position relative to loop_start.
+    timeline_f = (-frame_offset + frame) - loop_start
+
+    # Cycle position in timeline frames.
+    cycle_pos = timeline_f % L
+
+    return (cycle_pos * speed * K) % 1.0
+
+
+def _camera_shakify_loop_target_eval(frame, frame_offset, speed, K,
+                                      loop_start, loop_end):
+    """Compute eval_time for the loop target Empty.
+
+    Same progression as the primary, but offset by -E where E is the
+    fractional cycle error (D - round(D)).  This ensures the target's
+    eval_time reaches exactly 0.0 at the cycle boundary, matching the
+    primary's eval_time at the start of the next cycle.
+
+    Both empties are always actively shaking — the offset is typically
+    very small — so crossfading between them never produces stillness.
+    """
+    L = max(loop_end - loop_start, 2.0)
+    D = L * speed * K
+    E = D - round(D)
+
+    timeline_f = (-frame_offset + frame) - loop_start
+    cycle_pos = timeline_f % L
+
+    return (cycle_pos * speed * K - E) % 1.0
+
+
+def _camera_shakify_loop_fade(frame, frame_offset,
+                               loop_start, loop_end, blend_frames, easing_type):
+    """Compute influence fade factor for looped camera shake.
+
+    Returns 1.0 during normal playback, fades to 0.0 during the blend window
+    at the end of each cycle, then back to 1.0 at the start of the next cycle.
+
+    When blend_frames <= 0, auto-calculates as 20% of the loop range.
+
+    Easing types: 0=linear, 1=smoothstep, 2=ease_in, 3=ease_out.
+
+    Returns a value in [0.0, 1.0].
+    """
+    L = max(loop_end - loop_start, 2.0)
+
+    # Auto-calculate blend frames if needed.
+    B = blend_frames
+    if B <= 0:
+        B = max(6.0, L * 0.2)
+    B = min(B, L * 0.9)
+    B = max(B, 1.0)
+
+    # Timeline frame position relative to loop_start.
+    timeline_f = (-frame_offset + frame) - loop_start
+
+    # Cycle position in timeline frames.
+    cycle_pos = timeline_f % L
+
+    blend_start = L - B
+
+    if cycle_pos < blend_start:
+        return 1.0
+    else:
+        # Fade from 1.0 down to 0.0 across the blend window.
+        t = (cycle_pos - blend_start) / B
+        t = max(0.0, min(1.0, t))
+
+        # Apply easing.
+        easing = int(easing_type)
+        if easing == 1:    # Smoothstep (Hermite).
+            t = t * t * (3.0 - 2.0 * t)
+        elif easing == 2:  # Ease in (quadratic).
+            t = t * t
+        elif easing == 3:  # Ease out (quadratic).
+            t = 1.0 - (1.0 - t) * (1.0 - t)
+
+        return 1.0 - t
+
+
+def _register_driver_functions():
+    """Register the loop functions in Blender's driver namespace."""
+    bpy.app.driver_namespace["camera_shakify_loop_eval"] = _camera_shakify_loop_eval
+    bpy.app.driver_namespace["camera_shakify_loop_target_eval"] = _camera_shakify_loop_target_eval
+    bpy.app.driver_namespace["camera_shakify_loop_fade"] = _camera_shakify_loop_fade
+
+
+@persistent
+def _on_load_post(dummy):
+    _register_driver_functions()
 
 
 #========================================================
@@ -114,6 +222,20 @@ class CameraShakifyPanel(bpy.types.Panel):
             else:
                 col.prop(shake, "speed")
                 col.prop(shake, "offset")
+
+            col.separator()
+            col.prop(shake, "use_loop")
+            if shake.use_loop and not shake.use_manual_timing:
+                col.prop(shake, "loop_start")
+                col.prop(shake, "loop_end")
+                col.prop(shake, "loop_easing")
+                row2 = col.row(align=True)
+                row2.use_property_split = True
+                row2.prop(shake, "loop_blend_auto")
+                sub = col.row(align=True)
+                sub.use_property_split = True
+                sub.enabled = not shake.loop_blend_auto
+                sub.prop(shake, "loop_blend_frames")
 
         col.separator(factor=2.0)
 
@@ -224,37 +346,80 @@ def build_single_shake(camera, shake_item_index, collection, context):
     driver = constraint.driver_add("eval_time").driver
     driver.type = 'SCRIPTED'
     fps_factor = 1.0 / ((context.scene.render.fps / context.scene.render.fps_base) / shake_fps)
-    driver.expression = \
-        "((time if manual else ((-frame_offset + frame) * speed)) * {}) % 1.0" \
-        .format(fps_factor / shake_length)
+    K = fps_factor / shake_length
 
-    manual_timing_var = driver.variables.new()
-    manual_timing_var.name = "manual"
-    manual_timing_var.type = 'SINGLE_PROP'
-    manual_timing_var.targets[0].id_type = 'OBJECT'
-    manual_timing_var.targets[0].id = camera
-    manual_timing_var.targets[0].data_path = 'camera_shakes[{}].use_manual_timing'.format(shake_item_index)
+    if shake.use_loop and not shake.use_manual_timing:
+        # Looped mode: use custom driver function.
+        easing_map = {'LINEAR': 0, 'SMOOTH': 1, 'EASE_IN': 2, 'EASE_OUT': 3}
+        easing_int = easing_map.get(shake.loop_easing, 1)
 
-    time_var = driver.variables.new()
-    time_var.name = "time"
-    time_var.type = 'SINGLE_PROP'
-    time_var.targets[0].id_type = 'OBJECT'
-    time_var.targets[0].id = camera
-    time_var.targets[0].data_path = 'camera_shakes[{}].time'.format(shake_item_index)
+        driver.expression = \
+            "camera_shakify_loop_eval(" \
+            "frame, frame_offset, speed, {K}, " \
+            "loop_start, loop_end)" \
+            .format(K=K)
 
-    speed_var = driver.variables.new()
-    speed_var.name = "speed"
-    speed_var.type = 'SINGLE_PROP'
-    speed_var.targets[0].id_type = 'OBJECT'
-    speed_var.targets[0].id = camera
-    speed_var.targets[0].data_path = 'camera_shakes[{}].speed'.format(shake_item_index)
+        speed_var = driver.variables.new()
+        speed_var.name = "speed"
+        speed_var.type = 'SINGLE_PROP'
+        speed_var.targets[0].id_type = 'OBJECT'
+        speed_var.targets[0].id = camera
+        speed_var.targets[0].data_path = 'camera_shakes[{}].speed'.format(shake_item_index)
 
-    offset_var = driver.variables.new()
-    offset_var.name = "frame_offset"
-    offset_var.type = 'SINGLE_PROP'
-    offset_var.targets[0].id_type = 'OBJECT'
-    offset_var.targets[0].id = camera
-    offset_var.targets[0].data_path = 'camera_shakes[{}].offset'.format(shake_item_index)
+        offset_var = driver.variables.new()
+        offset_var.name = "frame_offset"
+        offset_var.type = 'SINGLE_PROP'
+        offset_var.targets[0].id_type = 'OBJECT'
+        offset_var.targets[0].id = camera
+        offset_var.targets[0].data_path = 'camera_shakes[{}].offset'.format(shake_item_index)
+
+        loop_start_var = driver.variables.new()
+        loop_start_var.name = "loop_start"
+        loop_start_var.type = 'SINGLE_PROP'
+        loop_start_var.targets[0].id_type = 'OBJECT'
+        loop_start_var.targets[0].id = camera
+        loop_start_var.targets[0].data_path = 'camera_shakes[{}].loop_start'.format(shake_item_index)
+
+        loop_end_var = driver.variables.new()
+        loop_end_var.name = "loop_end"
+        loop_end_var.type = 'SINGLE_PROP'
+        loop_end_var.targets[0].id_type = 'OBJECT'
+        loop_end_var.targets[0].id = camera
+        loop_end_var.targets[0].data_path = 'camera_shakes[{}].loop_end'.format(shake_item_index)
+
+    else:
+        # Non-looped mode: existing simple expression.
+        driver.expression = \
+            "((time if manual else ((-frame_offset + frame) * speed)) * {}) % 1.0" \
+            .format(K)
+
+        manual_timing_var = driver.variables.new()
+        manual_timing_var.name = "manual"
+        manual_timing_var.type = 'SINGLE_PROP'
+        manual_timing_var.targets[0].id_type = 'OBJECT'
+        manual_timing_var.targets[0].id = camera
+        manual_timing_var.targets[0].data_path = 'camera_shakes[{}].use_manual_timing'.format(shake_item_index)
+
+        time_var = driver.variables.new()
+        time_var.name = "time"
+        time_var.type = 'SINGLE_PROP'
+        time_var.targets[0].id_type = 'OBJECT'
+        time_var.targets[0].id = camera
+        time_var.targets[0].data_path = 'camera_shakes[{}].time'.format(shake_item_index)
+
+        speed_var = driver.variables.new()
+        speed_var.name = "speed"
+        speed_var.type = 'SINGLE_PROP'
+        speed_var.targets[0].id_type = 'OBJECT'
+        speed_var.targets[0].id = camera
+        speed_var.targets[0].data_path = 'camera_shakes[{}].speed'.format(shake_item_index)
+
+        offset_var = driver.variables.new()
+        offset_var.name = "frame_offset"
+        offset_var.type = 'SINGLE_PROP'
+        offset_var.targets[0].id_type = 'OBJECT'
+        offset_var.targets[0].id = camera
+        offset_var.targets[0].data_path = 'camera_shakes[{}].offset'.format(shake_item_index)
 
     #----------------
     # Set up the constraints and drivers on the camera object.
@@ -283,6 +448,52 @@ def build_single_shake(camera, shake_item_index, collection, context):
     rot_constraint.owner_space = 'LOCAL'
     rot_constraint.mix_mode = 'AFTER'
 
+    # Build the loop fade expression snippet and a helper to add its variables.
+    use_loop = shake.use_loop and not shake.use_manual_timing
+    if use_loop:
+        easing_map = {'LINEAR': 0, 'SMOOTH': 1, 'EASE_IN': 2, 'EASE_OUT': 3}
+        easing_int = easing_map.get(shake.loop_easing, 1)
+        fade_expr = " * camera_shakify_loop_fade(frame, frame_offset, loop_start, loop_end, blend_frames if not auto_blend else 0, {})".format(easing_int)
+    else:
+        fade_expr = ""
+
+    def _add_loop_fade_vars(drv):
+        """Add the driver variables needed by camera_shakify_loop_fade."""
+        v = drv.variables.new()
+        v.name = "frame_offset"
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id_type = 'OBJECT'
+        v.targets[0].id = camera
+        v.targets[0].data_path = 'camera_shakes[{}].offset'.format(shake_item_index)
+
+        v = drv.variables.new()
+        v.name = "loop_start"
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id_type = 'OBJECT'
+        v.targets[0].id = camera
+        v.targets[0].data_path = 'camera_shakes[{}].loop_start'.format(shake_item_index)
+
+        v = drv.variables.new()
+        v.name = "loop_end"
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id_type = 'OBJECT'
+        v.targets[0].id = camera
+        v.targets[0].data_path = 'camera_shakes[{}].loop_end'.format(shake_item_index)
+
+        v = drv.variables.new()
+        v.name = "blend_frames"
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id_type = 'OBJECT'
+        v.targets[0].id = camera
+        v.targets[0].data_path = 'camera_shakes[{}].loop_blend_frames'.format(shake_item_index)
+
+        v = drv.variables.new()
+        v.name = "auto_blend"
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id_type = 'OBJECT'
+        v.targets[0].id = camera
+        v.targets[0].data_path = 'camera_shakes[{}].loop_blend_auto'.format(shake_item_index)
+
     # Set up the location constraint driver.
     #
     # Note: we clear the keyframes from the driver's fcurve to dodge some
@@ -293,7 +504,7 @@ def build_single_shake(camera, shake_item_index, collection, context):
     fcurve.keyframe_points.clear()
     driver = fcurve.driver
     driver.type = 'SCRIPTED'
-    driver.expression = "{} * influence * location_scale / unit_scale * int(\"1\")".format(1.0 / (UNIT_SCALE_MAX * INFLUENCE_MAX * SCALE_MAX))
+    driver.expression = "{} * influence * location_scale / unit_scale * int(\"1\")".format(1.0 / (UNIT_SCALE_MAX * INFLUENCE_MAX * SCALE_MAX)) + fade_expr
     if "influence" not in driver.variables:
         var = driver.variables.new()
         var.name = "influence"
@@ -315,6 +526,8 @@ def build_single_shake(camera, shake_item_index, collection, context):
         var.targets[0].id_type = 'SCENE'
         var.targets[0].id = context.scene
         var.targets[0].data_path ='unit_settings.scale_length'
+    if use_loop:
+        _add_loop_fade_vars(driver)
 
     # Set up the rotation constraint driver.
     #
@@ -323,7 +536,7 @@ def build_single_shake(camera, shake_item_index, collection, context):
     fcurve.keyframe_points.clear()
     driver = fcurve.driver
     driver.type = 'SCRIPTED'
-    driver.expression = "influence * {}".format(1.0 / INFLUENCE_MAX)
+    driver.expression = "influence * {}".format(1.0 / INFLUENCE_MAX) + fade_expr
     if "influence" not in driver.variables:
         var = driver.variables.new()
         var.name = "influence"
@@ -331,6 +544,145 @@ def build_single_shake(camera, shake_item_index, collection, context):
         var.targets[0].id_type = 'OBJECT'
         var.targets[0].id = camera
         var.targets[0].data_path = 'camera_shakes[{}].influence'.format(shake_item_index)
+    if use_loop:
+        _add_loop_fade_vars(driver)
+
+    #----------------
+    # For looped shakes: create a target Empty pinned at cycle-start position,
+    # and a second pair of constraints that crossfade in during the blend window.
+    # This ensures the shake smoothly morphs to its start-of-cycle transform
+    # rather than fading to silence.
+    #----------------
+    if use_loop:
+        inv_fade_expr = " * (1.0 - camera_shakify_loop_fade(frame, frame_offset, loop_start, loop_end, blend_frames if not auto_blend else 0, {}))".format(easing_int)
+
+        # Create / fetch the target Empty.
+        target_object_name = shake_object_name + "_loop_target"
+        target_object = None
+        if target_object_name in bpy.data.objects:
+            target_object = bpy.data.objects[target_object_name]
+        else:
+            target_object = bpy.data.objects.new(target_object_name, None)
+        if target_object.name not in collection.objects:
+            collection.objects.link(target_object)
+
+        # Set up the target Empty — same action/slot but with an offset eval_time
+        # that reaches 0.0 exactly at the cycle boundary.
+        target_object.constraints.clear()
+        target_object.animation_data_clear()
+        target_anim_data = target_object.animation_data_create()
+        target_anim_data.action = action
+        target_anim_data.action = None
+        target_object.location = (0,0,0)
+        target_object.rotation_euler = (0,0,0)
+        target_object.rotation_quaternion = (0,0,0,0)
+        target_object.rotation_axis_angle = (0,0,0,0)
+        target_object.scale = (1,1,1)
+
+        target_action_constraint = target_object.constraints.new('ACTION')
+        target_action_constraint.use_eval_time = True
+        target_action_constraint.mix_mode = 'BEFORE'
+        target_action_constraint.action = action
+        target_action_constraint.action_slot = slot
+        target_action_constraint.frame_start = shake_range[0]
+        target_action_constraint.frame_end = shake_range[1]
+
+        # Drive the target's eval_time with the offset function.
+        # This plays the same shake but shifted so it hits eval_time 0.0
+        # at the cycle boundary — matching the primary's next-cycle start.
+        target_driver = target_action_constraint.driver_add("eval_time").driver
+        target_driver.type = 'SCRIPTED'
+        target_driver.expression = \
+            "camera_shakify_loop_target_eval(" \
+            "frame, frame_offset, speed, {K}, " \
+            "loop_start, loop_end)" \
+            .format(K=K)
+
+        t_speed_var = target_driver.variables.new()
+        t_speed_var.name = "speed"
+        t_speed_var.type = 'SINGLE_PROP'
+        t_speed_var.targets[0].id_type = 'OBJECT'
+        t_speed_var.targets[0].id = camera
+        t_speed_var.targets[0].data_path = 'camera_shakes[{}].speed'.format(shake_item_index)
+
+        t_offset_var = target_driver.variables.new()
+        t_offset_var.name = "frame_offset"
+        t_offset_var.type = 'SINGLE_PROP'
+        t_offset_var.targets[0].id_type = 'OBJECT'
+        t_offset_var.targets[0].id = camera
+        t_offset_var.targets[0].data_path = 'camera_shakes[{}].offset'.format(shake_item_index)
+
+        t_loop_start_var = target_driver.variables.new()
+        t_loop_start_var.name = "loop_start"
+        t_loop_start_var.type = 'SINGLE_PROP'
+        t_loop_start_var.targets[0].id_type = 'OBJECT'
+        t_loop_start_var.targets[0].id = camera
+        t_loop_start_var.targets[0].data_path = 'camera_shakes[{}].loop_start'.format(shake_item_index)
+
+        t_loop_end_var = target_driver.variables.new()
+        t_loop_end_var.name = "loop_end"
+        t_loop_end_var.type = 'SINGLE_PROP'
+        t_loop_end_var.targets[0].id_type = 'OBJECT'
+        t_loop_end_var.targets[0].id = camera
+        t_loop_end_var.targets[0].data_path = 'camera_shakes[{}].loop_end'.format(shake_item_index)
+
+        # Create target COPY_LOCATION constraint on camera.
+        target_loc_constraint = camera.constraints.new(type='COPY_LOCATION')
+        target_loc_constraint.name = BASE_NAME + "_loc_" + str(shake_item_index) + "_loop_target"
+        target_loc_constraint.show_expanded = False
+        target_loc_constraint.target = target_object
+        target_loc_constraint.target_space = 'WORLD'
+        target_loc_constraint.owner_space = 'LOCAL'
+        target_loc_constraint.use_offset = True
+
+        # Target location influence driver (inverted fade).
+        fcurve = target_loc_constraint.driver_add("influence")
+        fcurve.keyframe_points.clear()
+        driver = fcurve.driver
+        driver.type = 'SCRIPTED'
+        driver.expression = "{} * influence * location_scale / unit_scale * int(\"1\")".format(1.0 / (UNIT_SCALE_MAX * INFLUENCE_MAX * SCALE_MAX)) + inv_fade_expr
+        var = driver.variables.new()
+        var.name = "influence"
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = camera
+        var.targets[0].data_path = 'camera_shakes[{}].influence'.format(shake_item_index)
+        var = driver.variables.new()
+        var.name = "location_scale"
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = camera
+        var.targets[0].data_path = 'camera_shakes[{}].scale'.format(shake_item_index)
+        var = driver.variables.new()
+        var.name = "unit_scale"
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id_type = 'SCENE'
+        var.targets[0].id = context.scene
+        var.targets[0].data_path ='unit_settings.scale_length'
+        _add_loop_fade_vars(driver)
+
+        # Create target COPY_ROTATION constraint on camera.
+        target_rot_constraint = camera.constraints.new(type='COPY_ROTATION')
+        target_rot_constraint.name = BASE_NAME + "_rot_" + str(shake_item_index) + "_loop_target"
+        target_rot_constraint.show_expanded = False
+        target_rot_constraint.target = target_object
+        target_rot_constraint.target_space = 'WORLD'
+        target_rot_constraint.owner_space = 'LOCAL'
+        target_rot_constraint.mix_mode = 'AFTER'
+
+        # Target rotation influence driver (inverted fade).
+        fcurve = target_rot_constraint.driver_add("influence")
+        fcurve.keyframe_points.clear()
+        driver = fcurve.driver
+        driver.type = 'SCRIPTED'
+        driver.expression = "influence * {}".format(1.0 / INFLUENCE_MAX) + inv_fade_expr
+        var = driver.variables.new()
+        var.name = "influence"
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = camera
+        var.targets[0].data_path = 'camera_shakes[{}].influence'.format(shake_item_index)
+        _add_loop_fade_vars(driver)
 
 
 # Only for use in rebuilding camera shakes, to ensure that constraints, etc.
@@ -397,11 +749,14 @@ def rebuild_camera_shakes(camera, context):
     for constraint in remove_list:
         camera.constraints.remove(constraint)
 
-    # Remove shake empties for this camera.
-    name_match = re.compile("{}_[0-9]+".format(re.escape(BASE_NAME + "_" + camera.name)))
+    # Remove shake empties for this camera (including _loop_target empties).
+    name_match = re.compile("{}_[0-9]+(_loop_target)?".format(re.escape(BASE_NAME + "_" + camera.name)))
     for obj in collection.objects:
         if name_match.fullmatch(obj.name) != None:
-            obj.constraints[0].driver_remove("eval_time")
+            try:
+                obj.constraints[0].driver_remove("eval_time")
+            except TypeError:
+                pass  # Guard against empties without drivers.
             obj.animation_data_clear()
             bpy.data.objects.remove(obj)
 
@@ -431,7 +786,10 @@ def fix_camera_shakes_globally(context):
     # Delete the collection and everything in it.
     collection = ensure_camera_shakify_collection(context)
     for obj in collection.objects:
-        obj.constraints[0].driver_remove("eval_time")
+        try:
+            obj.constraints[0].driver_remove("eval_time")
+        except TypeError:
+            pass  # Guard against empties without drivers.
         obj.animation_data_clear()
         bpy.data.objects.remove(obj)
     context.scene.collection.children.unlink(collection)
@@ -452,23 +810,6 @@ def fix_camera_shakes_globally(context):
 
 def on_shake_type_update(shake_instance, context):
     rebuild_camera_shakes(shake_instance.id_data, context)
-
-
-#class ActionToPythonData(bpy.types.Operator):
-#    """Writes the action on the currently selected object to a text block as Python data"""
-#    bl_idname = "object.action_to_python_data"
-#    bl_label = "Action to Python Data"
-#    bl_options = {'UNDO'}
-#
-#    @classmethod
-#    def poll(cls, context):
-#        return context.active_object is not None \
-#               and context.active_object.animation_data is not None \
-#               and context.active_object.animation_data.action is not None
-#
-#    def execute(self, context):
-#        action_to_python_data_text(context.active_object.animation_data.action, "action_output.txt")
-#        return {'FINISHED'}
 
 
 class CameraShakeAdd(bpy.types.Operator):
@@ -621,6 +962,56 @@ class CameraShakeInstance(bpy.types.PropertyGroup):
         precision=1,
         step=100.0,
     )
+    use_loop: bpy.props.BoolProperty(
+        name="Loop",
+        description="Make the camera shake loop seamlessly between two timeline frames",
+        default=False,
+        options=set(),
+        update=on_shake_type_update,
+    )
+    loop_start: bpy.props.IntProperty(
+        name="Loop Start",
+        description="Timeline frame where the loop begins",
+        default=1,
+        min=0,
+        soft_max=10000,
+        options=set(),
+    )
+    loop_end: bpy.props.IntProperty(
+        name="Loop End",
+        description="Timeline frame where the loop ends and repeats",
+        default=120,
+        min=1,
+        soft_max=10000,
+        options=set(),
+    )
+    loop_blend_auto: bpy.props.BoolProperty(
+        name="Auto Blend",
+        description="Automatically calculate the blend frame count",
+        default=True,
+        options=set(),
+    )
+    loop_blend_frames: bpy.props.IntProperty(
+        name="Blend Frames",
+        description="Number of frames before the loop end where the shake eases back to its starting position",
+        default=24,
+        min=1,
+        soft_max=120,
+        options=set(),
+    )
+    loop_easing: bpy.props.EnumProperty(
+        name="Easing",
+        description="The easing curve used when blending back to the loop start",
+        items=[
+            ('LINEAR', "Linear", "Constant-rate blend"),
+            ('SMOOTH', "Smooth", "Ease in and out (smoothstep)"),
+            ('EASE_IN', "Ease In", "Start slow, end fast"),
+            ('EASE_OUT', "Ease Out", "Start fast, end slow"),
+        ],
+        default='SMOOTH',
+        options=set(),
+        update=on_shake_type_update,
+    )
 
 
 #========================================================
@@ -636,20 +1027,28 @@ def register():
     bpy.utils.register_class(CameraShakesFixGlobal)
     bpy.utils.register_class(CameraShakifyPrepFileForFarm)
 
-    # # Only needed for creating new shakes to add to this addon. Not for end users.
-    # bpy.utils.register_class(ActionToPythonData)
-    # bpy.types.VIEW3D_MT_object.append(
-    #     lambda self, context : self.layout.operator(ActionToPythonData.bl_idname)
-    # )
-
     # The list of camera shakes active on an camera, along with each shake's parameters.
     bpy.types.Object.camera_shakes = bpy.props.CollectionProperty(type=CameraShakeInstance)
     bpy.types.Object.camera_shakes_active_index = bpy.props.IntProperty(name="Camera Shake List Active Item Index", options = set())
 
     bpy.types.WindowManager.camera_shake_show_utils = bpy.props.BoolProperty(name="Show Camera Shake Utils UI", default=False)
 
+    # Register the custom driver functions for looped shakes.
+    _register_driver_functions()
+    bpy.app.handlers.load_post.append(_on_load_post)
+
 
 def unregister():
+    # Remove handler and driver namespace entry.
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    if "camera_shakify_loop_eval" in bpy.app.driver_namespace:
+        del bpy.app.driver_namespace["camera_shakify_loop_eval"]
+    if "camera_shakify_loop_target_eval" in bpy.app.driver_namespace:
+        del bpy.app.driver_namespace["camera_shakify_loop_target_eval"]
+    if "camera_shakify_loop_fade" in bpy.app.driver_namespace:
+        del bpy.app.driver_namespace["camera_shakify_loop_fade"]
+
     del bpy.types.Object.camera_shakes
     del bpy.types.Object.camera_shakes_active_index
 
@@ -662,7 +1061,6 @@ def unregister():
     bpy.utils.unregister_class(CameraShakesFixGlobal)
     bpy.utils.unregister_class(CameraShakifyPrepFileForFarm)
 
-    #bpy.utils.unregister_class(ActionToPythonData)
 
 
 if __name__ == "__main__":

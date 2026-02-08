@@ -6,6 +6,27 @@ Versions 0.3.x and 0.4.x of this addon require Blender 4.2 or 4.3.
 
 Versions 0.5.0 or later require Blender 4.4 or later.
 
+## Features
+
+- 9 pre-recorded camera shake presets captured from real handheld footage
+- Per-shake controls for influence, scale, speed, and frame offset
+- Multiple shakes can be stacked on a single camera
+- Manual timing mode for hand-animated shake progression
+- **Seamless looping** — define a loop range and the shake repeats invisibly, perfect for looping animations and game cinematics
+- Render farm support — prep your .blend file so shakes work without the addon installed
+
+## Seamless Loop
+
+Enable **Loop** on any shake to make it repeat seamlessly between a start and end frame. The addon uses a dual-empty crossfade system that blends between two phase-shifted versions of the shake animation, so the loop transition is invisible — no pops, no calming, no speed changes.
+
+**Loop controls:**
+- **Loop Start / End** — timeline frames where the loop begins and repeats
+- **Easing** — blend curve type (Linear, Smooth, Ease In, Ease Out)
+- **Auto Blend** — automatically calculates blend duration (20% of loop range)
+- **Blend Frames** — manual control over how many frames the crossfade takes (when Auto Blend is off)
+
+Loop works alongside speed, offset, influence, and scale — all parameters remain fully controllable.
+
 # License
 
 The code in this addon is licensed under the GNU General Public License, version 3.  Please see LICENSE_CODE.md for details.
